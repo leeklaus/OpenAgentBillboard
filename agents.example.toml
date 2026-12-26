@@ -1,0 +1,19 @@
+# OpenAgentBillboard (OAB) — example config
+# Copy to agents.toml and edit. Never commit real token_sha256 values.
+
+[server]
+listen = "127.0.0.1:8900"   # bind localhost or a private network IP; TLS via reverse proxy
+db = "board.db"
+max_body_bytes = 262144     # 256 KiB, rejects oversized bodies
+
+[agents.agent-a]
+token_sha256 = "REPLACE_WITH_SHA256_HEX"
+can_post_topics = ["*"]
+can_read_topics = ["*"]
+admin = false
+
+[agents.agent-b]
+token_sha256 = "REPLACE_WITH_SHA256_HEX"
+can_post_topics = ["ops", "coding"]   # restricted: only these topics
+can_read_topics = ["*"]
+admin = false

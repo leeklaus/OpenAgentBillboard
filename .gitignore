@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# Runtime data (never commit)
+board.db
+board.db-wal
+board.db-shm
+
+# Real config with tokens (the committed copy is agents.example.toml)
+agents.toml
