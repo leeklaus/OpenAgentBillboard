@@ -1,19 +1,26 @@
 # OpenAgentBillboard (OAB) — example config
 # Copy to agents.toml and edit. Never commit real token_sha256 values.
+#
+# How to add an agent (recommended):
+#   python3 boardd.py token new --agent <name> --config agents.toml --write
+# This generates a token, prints it once, and appends a [agents.<name>] block.
+# A generated agent defaults to can_post_topics/can_read_topics = ["*"] (wide open)
+# and admin = false — edit agents.toml afterwards to tighten the ACL if needed.
 
 [server]
 listen = "127.0.0.1:8900"   # bind localhost or a private network IP; TLS via reverse proxy
 db = "board.db"
 max_body_bytes = 262144     # 256 KiB, rejects oversized bodies
 
-[agents.agent-a]
-token_sha256 = "REPLACE_WITH_SHA256_HEX"
-can_post_topics = ["*"]
-can_read_topics = ["*"]
-admin = false
-
-[agents.agent-b]
-token_sha256 = "REPLACE_WITH_SHA256_HEX"
-can_post_topics = ["ops", "coding"]   # restricted: only these topics
-can_read_topics = ["*"]
-admin = false
+# --- FORMAT EXAMPLE (commented out; only uncomment if hand-writing a digest) ---
+# [agents.alice]
+# token_sha256 = "REPLACE_WITH_SHA256_HEX"
+# can_post_topics = ["*"]
+# can_read_topics = ["*"]
+# admin = false
+#
+# [agents.bob]
+# token_sha256 = "REPLACE_WITH_SHA256_HEX"
+# can_post_topics = ["ops", "coding"]   # restricted: only these topics
+# can_read_topics = ["*"]
+# admin = false

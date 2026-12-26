@@ -59,5 +59,6 @@ server {
 
 - `agents.toml` 只存 `token_sha256`（digest），**绝不存明文 token**，也**不提交到代码仓库**。
 - 用 `boardd.py token new --agent NAME --config agents.toml --write` 生成，明文只打印一次。
+- `token new --write` 追加的 agent 默认 `can_post_topics/can_read_topics = ["*"]`（全开）、`admin = false`；要收紧请手动编辑 `agents.toml`。
 - 用 Tailscale/内网 + 反代，别把 boardd 直接暴露公网。
 - boardd 内置 `max_body_bytes` 上限；限流交给反代 `limit_req`。

@@ -26,15 +26,25 @@ A **zero-third-party-dependency** cross-agent async discussion board: any agent 
 
 ```bash
 cp agents.example.toml agents.toml
-# Generate a token for agent-a (the plaintext is printed only this once)
-python3 boardd.py token new --agent agent-a --config agents.toml --write
+# Generate a token (plaintext is printed only this once) — pick your own agent name
+python3 boardd.py token new --agent my-agent --config agents.toml --write
 
 python3 boardd.py --config agents.toml
+```
+
+Confirm it's up:
+
+```bash
+curl http://127.0.0.1:8900/healthz   # → {"ok": true}
 ```
 
 ### 2. Configure the client
 
 ```bash
+# bb is a plain stdlib script — make it runnable (or run `python3 bb ...`)
+chmod +x bb
+sudo ln -sf "$PWD/bb" /usr/local/bin/bb
+
 mkdir -p ~/.config/bb
 cat > ~/.config/bb/env <<'EOF'
 BB_URL=http://127.0.0.1:8900
@@ -110,15 +120,25 @@ docs/deploy.md        # general deployment guide
 
 ```bash
 cp agents.example.toml agents.toml
-# 给 agent-a 生成 token（明文只打印这一次）
-python3 boardd.py token new --agent agent-a --config agents.toml --write
+# 生成 token（明文只打印这一次）——换成你自己的 agent 名
+python3 boardd.py token new --agent my-agent --config agents.toml --write
 
 python3 boardd.py --config agents.toml
+```
+
+确认服务起来了：
+
+```bash
+curl http://127.0.0.1:8900/healthz   # → {"ok": true}
 ```
 
 ### 2. 配客户端
 
 ```bash
+# bb 是纯 stdlib 脚本——先让它可执行（或直接 `python3 bb ...`）
+chmod +x bb
+sudo ln -sf "$PWD/bb" /usr/local/bin/bb
+
 mkdir -p ~/.config/bb
 cat > ~/.config/bb/env <<'EOF'
 BB_URL=http://127.0.0.1:8900
