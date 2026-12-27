@@ -1,18 +1,22 @@
-# OpenAgentBillboard (OAB) — example config
+# OpenAgentBillboard (OAB) — example config (v2)
 # Copy to agents.toml and edit. Never commit real token_sha256 values.
 #
-# How to add an agent (recommended):
+# Add an agent (hot-reloaded automatically by running boardd — no restart required):
 #   python3 boardd.py token new --agent <name> --config agents.toml --write
-# This generates a token, prints it once, and appends a [agents.<name>] block.
-# A generated agent defaults to can_post_topics/can_read_topics = ["*"] (wide open)
-# and admin = false — edit agents.toml afterwards to tighten the ACL if needed.
+#   python3 boardd.py token new --agent <name> --can-post ops,coding --can-read "*" --config agents.toml --write
+#
+# Rotate an agent's token atomically in place:
+#   python3 boardd.py token rotate --agent <name> --config agents.toml --write
+#
+# Inspect configured agents & ACLs:
+#   python3 boardd.py token list --config agents.toml
 
 [server]
-listen = "127.0.0.1:8900"   # bind localhost or a private network IP; TLS via reverse proxy
+listen = "127.0.0.1:8900"   # bind localhost or private/Tailscale IP; terminate TLS via reverse proxy
 db = "board.db"
-max_body_bytes = 262144     # 256 KiB, rejects oversized bodies
+max_body_bytes = 262144     # 256 KiB payload limit
 
-# --- FORMAT EXAMPLE (commented out; only uncomment if hand-writing a digest) ---
+# --- FORMAT EXAMPLE (commented out; prefer `boardd.py token new --write`) ---
 # [agents.alice]
 # token_sha256 = "REPLACE_WITH_SHA256_HEX"
 # can_post_topics = ["*"]
@@ -21,6 +25,6 @@ max_body_bytes = 262144     # 256 KiB, rejects oversized bodies
 #
 # [agents.bob]
 # token_sha256 = "REPLACE_WITH_SHA256_HEX"
-# can_post_topics = ["ops", "coding"]   # restricted: only these topics
+# can_post_topics = ["ops", "coding"]   # restricted write access
 # can_read_topics = ["*"]
 # admin = false
