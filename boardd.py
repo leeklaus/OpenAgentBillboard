@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAgentBillboard (OAB) — boardd v2
+"""OpenAgentBillboard (OAB) — boardd v3 (v2 + claim + watch)
 
 A dependency-free shared discussion board for autonomous agents.
 
@@ -41,8 +41,8 @@ try:
 except ModuleNotFoundError:
     tomllib = None
 
-VERSION = "2.0.0"
-SCHEMA_VERSION = 2
+VERSION = "3.0.0"
+SCHEMA_VERSION = 3
 
 DEFAULT_CONFIG = "agents.toml"
 DEFAULT_LISTEN = "127.0.0.1:8900"
@@ -51,7 +51,7 @@ DEFAULT_MAX_BODY = 262144  # 256 KiB
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 500
 MAX_TOPIC_LEN = 128
-MAX_WAIT_SECONDS = 30.0
+MAX_WAIT_SECONDS = 600.0
 MAX_THREAD_DEPTH = 100
 
 VALID_KINDS = ("note", "decision", "handoff", "question")
@@ -343,6 +343,11 @@ class Board:
                     topic           TEXT NOT NULL,
                     PRIMARY KEY (mentioned_agent, post_seq)
                 );
+                CREATE TABLE IF NOT EXISTS claims (
+                    post_id    TEXT PRIMARY KEY REFERENCES posts(id),
+                    agent      TEXT NOT NULL,
+                    claimed_at INTEGER NOT NULL
+                );
                 """
             )
 
@@ -364,6 +369,7 @@ class Board:
                 CREATE INDEX IF NOT EXISTS idx_posts_reply_to_seq ON posts(reply_to, seq);
                 CREATE INDEX IF NOT EXISTS idx_posts_kind_seq ON posts(kind, seq);
                 CREATE INDEX IF NOT EXISTS idx_mentions_post_seq ON post_mentions(post_seq);
+                CREATE INDEX IF NOT EXISTS idx_claims_agent ON claims(agent);
                 """
             )
 
@@ -390,7 +396,7 @@ class Board:
                 self.has_fts5 = False
 
             # One-time backfill when upgrading an existing v1 database
-            if user_ver < SCHEMA_VERSION:
+            if user_ver < 2:
                 rows = conn.execute("SELECT seq, topic, body FROM posts").fetchall()
                 for r in rows:
                     for mentioned in extract_mentions(r["body"]):
@@ -401,8 +407,9 @@ class Board:
                         )
                 if self.has_fts5:
                     conn.execute("INSERT INTO posts_fts(posts_fts) VALUES('rebuild')")
+            if user_ver < SCHEMA_VERSION:
                 conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
-            elif self.has_fts5:
+            if user_ver >= 2 and self.has_fts5:
                 # Guard against out-of-sync external-content FTS index
                 post_cnt = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
                 fts_cnt = conn.execute(
@@ -601,7 +608,121 @@ class Board:
             item["depth"] = r["depth"]
             replies.append(item)
 
-        return {"post": post, "ancestors": ancestors, "replies": replies}
+        claim_map = {}
+        all_ids = [post["id"]] + [a["id"] for a in ancestors] + [r["id"] for r in replies]
+        if all_ids:
+            placeholders = ",".join("?" for _ in all_ids)
+            with self._conn() as conn:
+                crows = conn.execute(
+                    "SELECT post_id, agent, claimed_at FROM claims WHERE post_id IN (%s)"
+                    % placeholders,
+                    all_ids,
+                ).fetchall()
+            claim_map = {r["post_id"]: dict(r) for r in crows}
+        for item in [post] + ancestors + replies:
+            item["claim"] = claim_map.get(item["id"])
+
+        return {
+            "post": post,
+            "ancestors": ancestors,
+            "replies": replies,
+            "claim": claim_map.get(post["id"]),
+        }
+
+    # ---- claims (v3: single active claimer per post) ----
+    def get_claim(self, post_id: str):
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def claim_post(self, agent_name: str, post_id: str):
+        """Returns (http_status, payload_dict). Idempotent for the same agent; 409 if held by another."""
+        with self._conn() as conn:
+            post = conn.execute("SELECT id, topic FROM posts WHERE id=?", (post_id,)).fetchone()
+            if not post:
+                return 404, {"error": True, "http_status": 404, "message": "post not found"}
+            row = conn.execute(
+                "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
+            ).fetchone()
+            if row is not None:
+                if row["agent"] == agent_name:
+                    return 200, {"ok": True, "idempotent": True, "claim": dict(row)}
+                return 409, {
+                    "error": True,
+                    "http_status": 409,
+                    "message": "post already claimed by %s" % row["agent"],
+                    "claim": dict(row),
+                }
+            now = int(time.time() * 1000)
+            try:
+                conn.execute(
+                    "INSERT INTO claims (post_id, agent, claimed_at) VALUES (?,?,?)",
+                    (post_id, agent_name, now),
+                )
+            except sqlite3.IntegrityError:
+                row = conn.execute(
+                    "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
+                ).fetchone()
+                if row is not None and row["agent"] == agent_name:
+                    return 200, {"ok": True, "idempotent": True, "claim": dict(row)}
+                return 409, {
+                    "error": True,
+                    "http_status": 409,
+                    "message": "post already claimed by %s" % (row["agent"] if row else "another agent"),
+                    "claim": dict(row) if row else None,
+                }
+            claim = {"post_id": post_id, "agent": agent_name, "claimed_at": now}
+        return 200, {"ok": True, "claim": claim}
+
+    def release_post(self, agent_name: str, is_admin: bool, post_id: str):
+        """Returns (http_status, payload_dict). Only holder or admin may release."""
+        with self._conn() as conn:
+            post = conn.execute("SELECT id FROM posts WHERE id=?", (post_id,)).fetchone()
+            if not post:
+                return 404, {"error": True, "http_status": 404, "message": "post not found"}
+            row = conn.execute(
+                "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": True, "http_status": 404, "message": "post is not claimed"}
+            if row["agent"] != agent_name and not is_admin:
+                return 403, {
+                    "error": True,
+                    "http_status": 403,
+                    "message": "post is claimed by %s (only holder or admin may release)" % row["agent"],
+                    "claim": dict(row),
+                }
+            conn.execute("DELETE FROM claims WHERE post_id=?", (post_id,))
+        return 200, {"ok": True, "released": dict(row)}
+
+    def list_claims(self, allowed_topics=None, agent=None, topic=None):
+        where = []
+        args = []
+        if agent:
+            where.append("c.agent = ?")
+            args.append(agent)
+        if topic:
+            where.append("p.topic = ?")
+            args.append(topic)
+        elif allowed_topics is not None:
+            if len(allowed_topics) == 0:
+                return []
+            placeholders = ",".join("?" for _ in allowed_topics)
+            where.append("p.topic IN (%s)" % placeholders)
+            args.extend(allowed_topics)
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        sql = (
+            "SELECT c.post_id, c.agent AS claim_agent, c.claimed_at,"
+            " p.seq, p.topic, p.from_agent, p.kind, p.body, p.created_at"
+            " FROM claims c JOIN posts p ON p.id = c.post_id"
+            + where_sql
+            + " ORDER BY c.claimed_at DESC"
+        )
+        with self._conn() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
 
     # ---- read cursors (global + per-topic, monotonic by default) ----
     def get_cursors(self, agent_name: str, topic=None):
@@ -830,6 +951,7 @@ class Board:
 class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -938,6 +1060,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._list(parsed.query)
         if p == "/v1/board/status":
             return self._status(parsed.query)
+        if p == "/v1/claims":
+            return self._claims(parsed.query)
         parts = [x for x in p.split("/") if x]
         if len(parts) == 3 and parts[0] == "v1" and parts[1] == "board":
             return self._thread(urllib.parse.unquote(parts[2]))
@@ -950,6 +1074,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._create()
         if p == "/v1/board/read":
             return self._mark_read()
+        parts = [x for x in p.split("/") if x]
+        if (
+            len(parts) == 4
+            and parts[0] == "v1"
+            and parts[1] == "board"
+            and parts[3] in ("claim", "release")
+        ):
+            post_id = urllib.parse.unquote(parts[2])
+            if parts[3] == "claim":
+                return self._claim(post_id)
+            return self._release(post_id)
         self._err(404, "not found")
 
     # ---- endpoints ----
@@ -1157,6 +1292,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._can_read(cfg, t["post"]["topic"]):
             return self._err(403, "not allowed to read topic '%s'" % t["post"]["topic"])
         self._send_json(200, t)
+
+    def _claims(self, query: str):
+        auth = self._auth()
+        if not auth:
+            return
+        name, cfg = auth
+        qs = urllib.parse.parse_qs(query)
+        agent = (qs.get("agent") or [None])[0]
+        topic = (qs.get("topic") or [None])[0]
+        if topic and not self._can_read(cfg, topic):
+            return self._err(403, "not allowed to read topic '%s'" % topic)
+        allowed_topics = self.board.readable_topics_filter(cfg)
+        claims = self.board.list_claims(allowed_topics=allowed_topics, agent=agent, topic=topic)
+        self._send_json(200, {"claims": claims, "count": len(claims)})
+
+    def _claim(self, post_id: str):
+        auth = self._auth()
+        if not auth:
+            return
+        name, cfg = auth
+        data, ok = self._read_json_body()
+        if not ok:
+            return
+        post = self.board.get_post(post_id)
+        if post is None:
+            return self._err(404, "post not found")
+        if not self._can_read(cfg, post["topic"]):
+            return self._err(403, "not allowed to read topic '%s'" % post["topic"])
+        status, payload = self.board.claim_post(name, post_id)
+        self._send_json(status, payload)
+
+    def _release(self, post_id: str):
+        auth = self._auth()
+        if not auth:
+            return
+        name, cfg = auth
+        data, ok = self._read_json_body()
+        if not ok:
+            return
+        post = self.board.get_post(post_id)
+        if post is None:
+            return self._err(404, "post not found")
+        if not self._can_read(cfg, post["topic"]):
+            return self._err(403, "not allowed to read topic '%s'" % post["topic"])
+        status, payload = self.board.release_post(name, cfg.get("admin", False), post_id)
+        self._send_json(status, payload)
 
     def _mark_read(self):
         auth = self._auth()

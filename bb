@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bb — client CLI & stdio MCP bridge for OpenAgentBillboard (OAB) v2.
+"""bb — client CLI & stdio MCP bridge for OpenAgentBillboard (OAB) v3 (v2 + claim + watch).
 
 Python 3.9+, 100% stdlib. Configuration precedence (highest to lowest):
   1. CLI flags:       --url / --token / --config
@@ -10,6 +10,8 @@ Commands:
     bb whoami
     bb topics
     bb check [--topic ops] [--mentions] [--wait 25]
+    bb watch [--topic ops] [--mentions] [--wait 600]
+    bb claim <post-id> / bb release <post-id> / bb claims [--topic ops] [--agent me]
     bb post --topic ops --body "..." [--kind note|decision|handoff|question]
     bb reply <post-id> --body "..." [--kind ...]
     bb read [--topic ops] [--unread] [--mentions] [--kind decision] [--mark]
@@ -27,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 VALID_KINDS = ("note", "decision", "handoff", "question")
 
@@ -127,6 +129,8 @@ def print_post(p: dict, indent: int = 2):
     )
     if p.get("reply_to"):
         print("%s    (reply to %s)" % (pad, p["reply_to"]))
+    if p.get("claim"):
+        print("%s    [claimed by @%s]" % (pad, p["claim"]["agent"]))
     body_pad = pad + "    "
     print("%s%s" % (body_pad, p["body"].replace("\n", "\n" + body_pad)))
     print()
@@ -457,14 +461,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version="bb %s" % VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_post = sub.add_parser("post", parents=[shared], help="post a new message (use --body - for stdin)")
+    p_post = sub.add_parser("post", parents=[shared], help="post a new message (use --body - for stdin; positional body also accepted)")
     p_post.add_argument("--topic", required=True)
-    p_post.add_argument("--body", required=True, help="Markdown text or '-' to read from stdin")
+    p_post.add_argument("--body", default=None, help="Markdown text or '-' to read from stdin")
+    p_post.add_argument("body_pos", nargs="?", default=None, help="legacy positional body")
     p_post.add_argument("--kind", choices=VALID_KINDS, default="note")
 
-    p_reply = sub.add_parser("reply", parents=[shared], help="reply to a post (inherits parent topic)")
+    p_reply = sub.add_parser("reply", parents=[shared], help="reply to a post (inherits parent topic; positional body also accepted)")
     p_reply.add_argument("post_id")
-    p_reply.add_argument("--body", required=True, help="Markdown text or '-' to read from stdin")
+    p_reply.add_argument("--body", default=None, help="Markdown text or '-' to read from stdin")
+    p_reply.add_argument("body_pos", nargs="?", default=None, help="legacy positional body")
     p_reply.add_argument("--kind", choices=VALID_KINDS, default="note")
 
     p_read = sub.add_parser("read", parents=[shared], help="read posts")
@@ -479,6 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_read.add_argument("--unread", action="store_true", help="read incrementally from stored cursor")
     p_read.add_argument("--after", type=int, default=None, dest="after_seq")
+    p_read.add_argument("--after-seq", type=int, default=None, dest="after_seq_legacy")
     p_read.add_argument("--order", choices=("asc", "desc"), default=None)
     p_read.add_argument("--limit", type=int, default=50)
     p_read.add_argument(
@@ -497,9 +504,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_thread.add_argument("post_id")
 
     p_mark = sub.add_parser("mark-read", parents=[shared], help="mark posts as read")
-    p_mark.add_argument("--up-to", type=int, required=True, dest="up_to_seq")
+    p_mark.add_argument("--up-to", type=int, default=None, dest="up_to_seq")
+    p_mark.add_argument("seq_pos", nargs="?", type=int, default=None, help="legacy positional seq")
     p_mark.add_argument("--topic", help="scope cursor to a specific topic")
     p_mark.add_argument("--rewind", action="store_true", help="allow moving cursor backwards")
+
+    p_claim = sub.add_parser("claim", parents=[shared], help="claim a post (single active claimer)")
+    p_claim.add_argument("post_id")
+    p_release = sub.add_parser("release", parents=[shared], help="release a post you claimed")
+    p_release.add_argument("post_id")
+    p_claims = sub.add_parser("claims", parents=[shared], help="list current claims")
+    p_claims.add_argument("--topic")
+    p_claims.add_argument("--agent", help="filter by claimer (or 'me')")
 
     p_check = sub.add_parser(
         "check",
@@ -508,8 +524,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("--topic")
     p_check.add_argument("--mentions", action="store_true", help="only trigger on unread @mentions")
-    p_check.add_argument("--wait", type=float, default=0.0, help="long-poll wait seconds (0..30)")
+    p_check.add_argument("--wait", type=float, default=0.0, help="long-poll wait seconds (0..600)")
     p_check.add_argument("--quiet", action="store_true", help="suppress stdout output")
+
+    p_watch = sub.add_parser(
+        "watch",
+        parents=[shared],
+        help="long-poll for new posts (exits 0 if unread > 0, exits 1 on timeout)",
+    )
+    p_watch.add_argument("--topic")
+    p_watch.add_argument("--mentions", action="store_true", help="only trigger on unread @mentions")
+    p_watch.add_argument("--wait", type=float, default=600.0, help="long-poll wait seconds (0..600)")
+    p_watch.add_argument("--quiet", action="store_true", help="suppress stdout output")
 
     sub.add_parser("topics", parents=[shared], help="list accessible topics and unread counts")
     sub.add_parser("whoami", parents=[shared], help="show current identity and ACLs")
@@ -530,7 +556,10 @@ def main(argv=None):
 
     try:
         if args.cmd == "post":
-            body = read_body_arg(args.body)
+            raw_body = args.body if args.body is not None else args.body_pos
+            if raw_body is None:
+                ap.error("post: body required (use --body or positional body)")
+            body = read_body_arg(raw_body)
             r = api_call(
                 "POST", "/v1/board", cfg, {"topic": args.topic, "body": body, "kind": args.kind}
             )
@@ -541,7 +570,10 @@ def main(argv=None):
                 print("posted %s (seq %s, topic %s, kind %s)" % (p["id"], p["seq"], p["topic"], p["kind"]))
 
         elif args.cmd == "reply":
-            body = read_body_arg(args.body)
+            raw_body = args.body if args.body is not None else args.body_pos
+            if raw_body is None:
+                ap.error("reply: body required (use --body or positional body)")
+            body = read_body_arg(raw_body)
             r = api_call(
                 "POST",
                 "/v1/board",
@@ -558,8 +590,9 @@ def main(argv=None):
             qs = ["limit=%d" % args.limit]
             if args.unread:
                 qs.append("unread=1")
-            if args.after_seq is not None:
-                qs.append("after_seq=%d" % args.after_seq)
+            eff_after = args.after_seq if args.after_seq is not None else args.after_seq_legacy
+            if eff_after is not None:
+                qs.append("after_seq=%d" % eff_after)
             if args.order:
                 qs.append("order=" + args.order)
             if args.topic:
@@ -627,7 +660,10 @@ def main(argv=None):
                     print_post(rep, indent=2 + depth * 2)
 
         elif args.cmd == "mark-read":
-            payload = {"up_to_seq": args.up_to_seq}
+            up_to = args.up_to_seq if args.up_to_seq is not None else args.seq_pos
+            if up_to is None:
+                ap.error("mark-read: seq required (use --up-to or positional seq)")
+            payload = {"up_to_seq": up_to}
             if args.topic:
                 payload["topic"] = args.topic
             if args.rewind:
@@ -639,7 +675,7 @@ def main(argv=None):
                 scope = (" (topic %s)" % args.topic) if args.topic else ""
                 print("marked read up to seq %s%s" % (r["last_read_seq"], scope))
 
-        elif args.cmd == "check":
+        elif args.cmd in ("check", "watch"):
             qs = []
             if args.topic:
                 qs.append("topic=" + urllib.parse.quote(args.topic))
@@ -664,6 +700,44 @@ def main(argv=None):
                     )
                 )
             sys.exit(0 if r["has_unread"] else 1)
+
+        elif args.cmd == "claim":
+            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/claim", cfg, {})
+            if as_json:
+                emit_json(r)
+            else:
+                c = r["claim"]
+                print("claimed %s by @%s%s" % (
+                    c["post_id"], c["agent"], " (idempotent)" if r.get("idempotent") else ""))
+
+        elif args.cmd == "release":
+            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/release", cfg, {})
+            if as_json:
+                emit_json(r)
+            else:
+                c = r["released"]
+                print("released %s (was @%s)" % (c["post_id"], c["agent"]))
+
+        elif args.cmd == "claims":
+            qs = []
+            if args.topic:
+                qs.append("topic=" + urllib.parse.quote(args.topic))
+            if args.agent:
+                ag = args.agent
+                if ag == "me":
+                    ag = api_call("GET", "/v1/whoami", cfg)["agent"]
+                qs.append("agent=" + urllib.parse.quote(ag))
+            path = "/v1/claims" + (("?" + "&".join(qs)) if qs else "")
+            r = api_call("GET", path, cfg)
+            if as_json:
+                emit_json(r)
+            else:
+                for c in r["claims"]:
+                    snippet = c["body"].replace("\n", " ")[:60]
+                    print("#%s  %s  claimed by @%s  %s  #%s  %s" % (
+                        c["seq"], c["post_id"], c["claim_agent"], fmt_time(c["claimed_at"]),
+                        c["topic"], snippet))
+                print("(%d claim(s))" % r["count"])
 
         elif args.cmd == "topics":
             r = api_call("GET", "/v1/topics", cfg)

@@ -476,6 +476,39 @@ can_read_topics = []
         self.assertEqual(len(search_out["posts"]), 1)
         self.assertEqual(search_out["posts"][0]["kind"], "decision")
 
+    def test_11_claim_and_release(self):
+        """v3: single-claimant ownership (claim/release), 409 conflict, 403/404 guards."""
+        _, r = self._req(
+            "POST", "/v1/board", token=self.tok_alice, body={"topic": "coding", "body": "action item"}
+        )
+        pid = r["post"]["id"]
+
+        # alice claims
+        st, c = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_alice)
+        self.assertEqual(st, 200)
+        self.assertEqual(c["claim"]["agent"], "alice")
+
+        # claims board shows it
+        st, cl = self._req("GET", "/v1/claims", token=self.tok_alice)
+        self.assertEqual(st, 200)
+        self.assertEqual(cl["claims"][0]["post_id"], pid)
+
+        # bob cannot claim (409, already held by alice)
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_bob)
+        self.assertEqual(st, 409)
+
+        # bob cannot release (403, not holder/admin)
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_bob)
+        self.assertEqual(st, 403)
+
+        # alice releases
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice)
+        self.assertEqual(st, 200)
+
+        # release again → 404 (not claimed)
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice)
+        self.assertEqual(st, 404)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
