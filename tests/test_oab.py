@@ -29,6 +29,8 @@ class OABServerTestCase(unittest.TestCase):
         self.tok_alice = "tok_alice_secret_123"
         self.tok_bob = "tok_bob_secret_456"
         self.tok_admin = "tok_admin_secret_789"
+        self.tok_readonly = "tok_readonly_secret_111"
+        self.tok_writeonly = "tok_writeonly_secret_222"
 
         with open(self.cfg_path, "w", encoding="utf-8") as f:
             f.write(
@@ -53,12 +55,24 @@ token_sha256 = %s
 admin = true
 can_post_topics = []
 can_read_topics = []
+
+[agents.readonly]
+token_sha256 = %s
+can_post_topics = []
+can_read_topics = ["*"]
+
+[agents.writeonly]
+token_sha256 = %s
+can_post_topics = ["*"]
+can_read_topics = []
 """
                 % (
                     json.dumps(self.db_path),
                     json.dumps(boardd.sha256_hex(self.tok_alice)),
                     json.dumps(boardd.sha256_hex(self.tok_bob)),
                     json.dumps(boardd.sha256_hex(self.tok_admin)),
+                    json.dumps(boardd.sha256_hex(self.tok_readonly)),
+                    json.dumps(boardd.sha256_hex(self.tok_writeonly)),
                 )
             )
 
@@ -508,6 +522,75 @@ can_read_topics = []
         # release again → 404 (not claimed)
         st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice)
         self.assertEqual(st, 404)
+
+    def test_12_claim_acl_readonly_writeonly(self):
+        """v3.0.1: claim requires read+post — read-only and write-only observers cannot claim."""
+        _, r = self._req(
+            "POST", "/v1/board", token=self.tok_alice, body={"topic": "coding", "body": "needs an owner"}
+        )
+        pid = r["post"]["id"]
+
+        # read-only (can read, cannot post) → 403
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_readonly)
+        self.assertEqual(st, 403)
+
+        # write-only (can post, cannot read) → 403
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_writeonly)
+        self.assertEqual(st, 403)
+
+        # admin bypasses both → 200
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_admin)
+        self.assertEqual(st, 200)
+        self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_admin)
+
+    def test_13_db_newer_write_guard(self):
+        """v3.0.1: writes rejected (503) when db schema is newer than this server."""
+        d = tempfile.TemporaryDirectory()
+        try:
+            db = os.path.join(d.name, "newer.db")
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE TABLE posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE,"
+                " topic TEXT, from_agent TEXT, body TEXT, reply_to TEXT, kind TEXT DEFAULT 'note',"
+                " created_at INTEGER)"
+            )
+            conn.execute("PRAGMA user_version = 999")
+            conn.commit()
+            conn.close()
+            cfg = os.path.join(d.name, "agents.toml")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(
+                    '[server]\ndb = %s\n[agents.alice]\ntoken_sha256 = %s\n'
+                    'can_post_topics=["*"]\ncan_read_topics=["*"]\n'
+                    % (json.dumps(db), json.dumps(boardd.sha256_hex(self.tok_alice)))
+                )
+            b = boardd.Board(cfg)
+            self.assertTrue(b.db_too_new)
+
+            class H(boardd.Handler):
+                board = b
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            srv = boardd.ReusableThreadingHTTPServer(("127.0.0.1", 0), H)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request(
+                    "POST", "/v1/board",
+                    body=json.dumps({"topic": "ops", "body": "x"}).encode(),
+                    headers={"Authorization": "Bearer " + self.tok_alice, "Content-Type": "application/json"},
+                )
+                resp = c.getresponse()
+                c.close()
+                self.assertEqual(resp.status, 503)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            d.cleanup()
 
 
 if __name__ == "__main__":

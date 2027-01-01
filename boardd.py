@@ -41,7 +41,7 @@ try:
 except ModuleNotFoundError:
     tomllib = None
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 SCHEMA_VERSION = 3
 
 DEFAULT_CONFIG = "agents.toml"
@@ -253,6 +253,7 @@ class Board:
         self.has_fts5 = False
         self._cond = threading.Condition()
         self._write_epoch = 0
+        self.db_too_new = False
         self._init_db()
 
     def _reload_config_if_needed(self, force: bool = False) -> dict:
@@ -312,6 +313,12 @@ class Board:
         with self._conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            if user_ver > SCHEMA_VERSION:
+                self.db_too_new = True
+                sys.stderr.write(
+                    "[boardd] WARNING: db schema v%d is newer than server v%d; writes disabled\n"
+                    % (user_ver, SCHEMA_VERSION)
+                )
 
             conn.executescript(
                 """
@@ -1068,6 +1075,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._err(404, "not found")
 
     def do_POST(self):
+        if self.board.db_too_new:
+            return self._err(503, "database schema is newer than this server version; writes disabled")
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path.rstrip("/") or "/"
         if p == "/v1/board":
@@ -1318,8 +1327,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         post = self.board.get_post(post_id)
         if post is None:
             return self._err(404, "post not found")
-        if not self._can_read(cfg, post["topic"]):
-            return self._err(403, "not allowed to read topic '%s'" % post["topic"])
+        if not (self._can_read(cfg, post["topic"]) and self._can_post(cfg, post["topic"])):
+            return self._err(403, "claim requires read+post access to topic '%s'" % post["topic"])
         status, payload = self.board.claim_post(name, post_id)
         self._send_json(status, payload)
 
