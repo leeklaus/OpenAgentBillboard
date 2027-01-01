@@ -45,6 +45,14 @@ VERSION = "3.1.0"
 SCHEMA_VERSION = 4
 DEFAULT_TTL_SECONDS = 3600  # claim lease default: 1 hour
 
+
+def _parse_version(v):
+    """Parse a dotted version string into a comparable tuple."""
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except (TypeError, ValueError):
+        return ()
+
 DEFAULT_CONFIG = "agents.toml"
 DEFAULT_LISTEN = "127.0.0.1:8900"
 DEFAULT_DB = "board.db"
@@ -251,6 +259,9 @@ class Board:
 
         self.db_path = self.cfg["server"].get("db", DEFAULT_DB)
         self.max_body = int(self.cfg["server"].get("max_body_bytes", DEFAULT_MAX_BODY))
+        self.min_client = self.cfg["server"].get("min_client", "0.0.0")
+        self.bb_url = self.cfg["server"].get("bb_url", "")
+        self.bb_sha256 = self.cfg["server"].get("bb_sha256", "")
         self.has_fts5 = False
         self._cond = threading.Condition()
         self._write_epoch = 0
@@ -276,6 +287,9 @@ class Board:
                         self.max_body = int(
                             new_cfg["server"].get("max_body_bytes", DEFAULT_MAX_BODY)
                         )
+                        self.min_client = new_cfg["server"].get("min_client", "0.0.0")
+                        self.bb_url = new_cfg["server"].get("bb_url", "")
+                        self.bb_sha256 = new_cfg["server"].get("bb_sha256", "")
                 except Exception as exc:
                     if force or self.cfg is None:
                         raise
@@ -478,6 +492,22 @@ class Board:
         d["mentions"] = extract_mentions(d["body"])
         return d
 
+    def _attach_claims(self, posts):
+        """Attach current claim (public, no lease_id) to each post in-place."""
+        if not posts:
+            return
+        ids = [p["id"] for p in posts]
+        placeholders = ",".join("?" for _ in ids)
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT post_id, agent, claimed_at, expires_at, status FROM claims WHERE post_id IN (%s)"
+                % placeholders,
+                ids,
+            ).fetchall()
+        claim_map = {r["post_id"]: self._public_claim(dict(r)) for r in rows}
+        for p in posts:
+            p["claim"] = claim_map.get(p["id"])
+
     # ---- posts ----
     def create_post(self, agent_name: str, topic: str, body: str, reply_to=None, kind: str = "note"):
         post_id = "p_" + secrets.token_hex(8)
@@ -583,7 +613,9 @@ class Board:
 
         has_more = len(rows) > limit
         sliced = rows[:limit]
-        return [self._decorate_post(r) for r in sliced], has_more
+        decorated = [self._decorate_post(r) for r in sliced]
+        self._attach_claims(decorated)
+        return decorated, has_more
 
     def thread(self, post_id: str):
         """Return target post, full ancestor chain, and full recursive descendant reply tree."""
@@ -637,25 +669,13 @@ class Board:
             item["depth"] = r["depth"]
             replies.append(item)
 
-        claim_map = {}
-        all_ids = [post["id"]] + [a["id"] for a in ancestors] + [r["id"] for r in replies]
-        if all_ids:
-            placeholders = ",".join("?" for _ in all_ids)
-            with self._conn() as conn:
-                crows = conn.execute(
-                    "SELECT post_id, agent, claimed_at FROM claims WHERE post_id IN (%s)"
-                    % placeholders,
-                    all_ids,
-                ).fetchall()
-            claim_map = {r["post_id"]: dict(r) for r in crows}
-        for item in [post] + ancestors + replies:
-            item["claim"] = claim_map.get(item["id"])
+        self._attach_claims([post] + ancestors + replies)
 
         return {
             "post": post,
             "ancestors": ancestors,
             "replies": replies,
-            "claim": claim_map.get(post["id"]),
+            "claim": post.get("claim"),
         }
 
     # ---- claims (v3: single active claimer per post) ----
@@ -1111,6 +1131,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if name is None:
             self._err(401, "invalid token")
             return None
+        expected = self.headers.get("X-OAB-Expected-Agent", "")
+        if expected and expected != name:
+            self._send_json(
+                412,
+                {
+                    "error": True,
+                    "code": "expected_agent_mismatch",
+                    "http_status": 412,
+                    "message": "token identity (%s) does not match expected agent (%s)" % (name, expected),
+                },
+            )
+            return None
         return name, cfg
 
     @staticmethod
@@ -1133,12 +1165,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None, "'%s' must be >= %d" % (name, min_val)
         return val, None
 
+    def _guard_version(self, cfg: dict) -> bool:
+        """Phase B hard gating: reject writes from too-old clients (admin / allow_raw_http exempt)."""
+        min_client = self.board.min_client
+        if not min_client or min_client == "0.0.0":
+            return False
+        if cfg.get("admin", False) or cfg.get("allow_raw_http", False):
+            return False
+        client_v = self.headers.get("X-BB-Version", "")
+        if not client_v or _parse_version(client_v) < _parse_version(min_client):
+            self._send_json(
+                403,
+                {
+                    "error": True,
+                    "code": "client_upgrade_required",
+                    "http_status": 403,
+                    "min_client": min_client,
+                    "message": "client version too old; run bb self-update",
+                },
+            )
+            return True
+        return False
+
     # ---- routing ----
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path.rstrip("/") or "/"
         if p == "/healthz":
             return self._send_json(200, {"ok": True, "version": VERSION})
+        if p == "/v1/meta":
+            return self._meta()
         if p == "/v1/whoami":
             return self._whoami()
         if p == "/v1/topics":
@@ -1179,6 +1235,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._err(404, "not found")
 
     # ---- endpoints ----
+    def _meta(self):
+        auth = self._auth()
+        if not auth:
+            return
+        self._send_json(
+            200,
+            {
+                "version": VERSION,
+                "min_client": self.board.min_client,
+                "bb_url": self.board.bb_url,
+                "bb_sha256": self.board.bb_sha256,
+            },
+        )
+
     def _whoami(self):
         auth = self._auth()
         if not auth:
@@ -1221,25 +1291,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._err(400, "'wait' must be >= 0")
         wait_sec = min(wait_sec, MAX_WAIT_SECONDS)
 
+        min_client = self.board.min_client
+        client_v = self.headers.get("X-BB-Version", "")
+        upgrade_required = bool(
+            min_client and min_client != "0.0.0"
+            and (not client_v or _parse_version(client_v) < _parse_version(min_client))
+        )
+
         if topic and not self._can_read(cfg, topic):
             return self._err(403, "not allowed to read topic '%s'" % topic)
 
         deadline = time.monotonic() + wait_sec
+        epoch = self.board.write_epoch
+        st = self.board.status(name, cfg, topic=topic, mentions_only=mentions_only)
+        st["version"] = VERSION
+        st["min_client"] = min_client
+        st["upgrade_required"] = upgrade_required
         while True:
-            epoch = self.board.write_epoch
-            st = self.board.status(name, cfg, topic=topic, mentions_only=mentions_only)
             if st["has_unread"] or wait_sec <= 0:
                 return self._send_json(200, st)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return self._send_json(200, st)
-            self.board.wait_for_activity(epoch, timeout=min(remaining, 2.0))
+            new_epoch = self.board.wait_for_activity(epoch, timeout=min(remaining, 2.0))
+            if new_epoch != epoch:
+                # a write happened -> re-query status once (avoids busy-polling SQLite every 2s)
+                epoch = new_epoch
+                st = self.board.status(name, cfg, topic=topic, mentions_only=mentions_only)
+                st["version"] = VERSION
+                st["min_client"] = min_client
+                st["upgrade_required"] = upgrade_required
 
     def _create(self):
         auth = self._auth()
         if not auth:
             return
         name, cfg = auth
+        if self._guard_version(cfg):
+            return
         data, ok = self._read_json_body()
         if not ok:
             return
@@ -1403,6 +1492,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not auth:
             return
         name, cfg = auth
+        if self._guard_version(cfg):
+            return
         data, ok = self._read_json_body()
         if not ok:
             return
@@ -1426,6 +1517,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not auth:
             return
         name, cfg = auth
+        if self._guard_version(cfg):
+            return
         data, ok = self._read_json_body()
         if not ok:
             return
@@ -1445,6 +1538,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not auth:
             return
         name, cfg = auth
+        if self._guard_version(cfg):
+            return
         data, ok = self._read_json_body()
         if not ok:
             return
@@ -1462,6 +1557,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not auth:
             return
         name, cfg = auth
+        if self._guard_version(cfg):
+            return
         data, ok = self._read_json_body()
         if not ok:
             return

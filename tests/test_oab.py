@@ -639,6 +639,67 @@ can_read_topics = []
         finally:
             d.cleanup()
 
+    def test_16_expected_agent_mismatch(self):
+        """v3.1: X-OAB-Expected-Agent mismatch is rejected (412) before any action."""
+        st, _ = self._req("GET", "/v1/whoami", token=self.tok_alice, headers={"X-OAB-Expected-Agent": "bob"})
+        self.assertEqual(st, 412)
+        st, _ = self._req("GET", "/v1/whoami", token=self.tok_alice, headers={"X-OAB-Expected-Agent": "alice"})
+        self.assertEqual(st, 200)
+
+    def test_17_version_gating(self):
+        """v3.1: Phase B hard gating rejects old/missing client version on write."""
+        d = tempfile.TemporaryDirectory()
+        try:
+            db = os.path.join(d.name, "g.db")
+            cfg = os.path.join(d.name, "agents.toml")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(
+                    '[server]\ndb = %s\nmin_client = "9.9.9"\n'
+                    '[agents.alice]\ntoken_sha256 = %s\ncan_post_topics=["*"]\ncan_read_topics=["*"]\n'
+                    '[agents.root]\ntoken_sha256 = %s\nadmin = true\n'
+                    % (json.dumps(db), json.dumps(boardd.sha256_hex(self.tok_alice)), json.dumps(boardd.sha256_hex(self.tok_admin)))
+                )
+            b = boardd.Board(cfg)
+
+            class H(boardd.Handler):
+                board = b
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            srv = boardd.ReusableThreadingHTTPServer(("127.0.0.1", 0), H)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                def post(token, headers=None):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    hdrs = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+                    if headers:
+                        hdrs.update(headers)
+                    c.request("POST", "/v1/board", body=json.dumps({"topic": "ops", "body": "x"}).encode(), headers=hdrs)
+                    r = c.getresponse()
+                    body = json.loads(r.read().decode())
+                    c.close()
+                    return r.status, body
+
+                # no version header -> 403 client_upgrade_required
+                st, body = post(self.tok_alice)
+                self.assertEqual(st, 403)
+                self.assertEqual(body["code"], "client_upgrade_required")
+
+                # new version -> passes
+                st, _ = post(self.tok_alice, {"X-BB-Version": "9.9.9"})
+                self.assertEqual(st, 201)
+
+                # admin exempt (no version header) -> passes
+                st, _ = post(self.tok_admin)
+                self.assertEqual(st, 201)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            d.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
