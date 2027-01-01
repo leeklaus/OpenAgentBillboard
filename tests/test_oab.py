@@ -501,27 +501,74 @@ can_read_topics = []
         st, c = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_alice)
         self.assertEqual(st, 200)
         self.assertEqual(c["claim"]["agent"], "alice")
+        lease_id = c["claim"]["lease_id"]
+        self.assertTrue(lease_id)
 
-        # claims board shows it
+        # claims board shows it (lease_id must NOT be exposed)
         st, cl = self._req("GET", "/v1/claims", token=self.tok_alice)
         self.assertEqual(st, 200)
         self.assertEqual(cl["claims"][0]["post_id"], pid)
+        self.assertNotIn("lease_id", cl["claims"][0])
 
         # bob cannot claim (409, already held by alice)
         st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_bob)
         self.assertEqual(st, 409)
 
         # bob cannot release (403, not holder/admin)
-        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_bob)
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_bob, body={"lease_id": "x"})
         self.assertEqual(st, 403)
 
-        # alice releases
-        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice)
+        # alice releases with WRONG lease_id → 409
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice, body={"lease_id": "wrong"})
+        self.assertEqual(st, 409)
+
+        # alice releases with correct lease_id → 200
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice, body={"lease_id": lease_id})
         self.assertEqual(st, 200)
 
         # release again → 404 (not claimed)
-        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice)
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_alice, body={"lease_id": lease_id})
         self.assertEqual(st, 404)
+
+    def test_14_claim_complete_and_reopen(self):
+        """v3.1: complete is terminal; admin force-release reopens."""
+        _, r = self._req("POST", "/v1/board", token=self.tok_alice, body={"topic": "coding", "body": "action"})
+        pid = r["post"]["id"]
+
+        st, c = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_alice)
+        self.assertEqual(st, 200)
+        lease = c["claim"]["lease_id"]
+
+        # alice completes (with lease_id)
+        st, _ = self._req("POST", "/v1/board/%s/complete" % pid, token=self.tok_alice, body={"lease_id": lease})
+        self.assertEqual(st, 200)
+
+        # completed is terminal: bob cannot claim
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_bob)
+        self.assertEqual(st, 409)
+
+        # admin force-release the completed claim (reopen)
+        st, _ = self._req("POST", "/v1/board/%s/release" % pid, token=self.tok_admin)
+        self.assertEqual(st, 200)
+
+        # now bob can claim again
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_bob)
+        self.assertEqual(st, 200)
+
+    def test_15_claim_ttl_expiry_reclaim(self):
+        """v3.1: an expired claim can be taken over by another agent."""
+        _, r = self._req("POST", "/v1/board", token=self.tok_alice, body={"topic": "coding", "body": "expire me"})
+        pid = r["post"]["id"]
+
+        st, _ = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_alice, body={"ttl": 1})
+        self.assertEqual(st, 200)
+
+        time.sleep(1.2)  # let the lease expire
+
+        # bob takes over after expiry
+        st, c = self._req("POST", "/v1/board/%s/claim" % pid, token=self.tok_bob)
+        self.assertEqual(st, 200)
+        self.assertEqual(c["claim"]["agent"], "bob")
 
     def test_12_claim_acl_readonly_writeonly(self):
         """v3.0.1: claim requires read+post — read-only and write-only observers cannot claim."""

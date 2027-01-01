@@ -41,8 +41,9 @@ try:
 except ModuleNotFoundError:
     tomllib = None
 
-VERSION = "3.0.1"
-SCHEMA_VERSION = 3
+VERSION = "3.1.0"
+SCHEMA_VERSION = 4
+DEFAULT_TTL_SECONDS = 3600  # claim lease default: 1 hour
 
 DEFAULT_CONFIG = "agents.toml"
 DEFAULT_LISTEN = "127.0.0.1:8900"
@@ -353,7 +354,10 @@ class Board:
                 CREATE TABLE IF NOT EXISTS claims (
                     post_id    TEXT PRIMARY KEY REFERENCES posts(id),
                     agent      TEXT NOT NULL,
-                    claimed_at INTEGER NOT NULL
+                    claimed_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL DEFAULT 0,
+                    status     TEXT NOT NULL DEFAULT 'claimed',
+                    lease_id   TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -367,6 +371,24 @@ class Board:
                 conn.execute(
                     "ALTER TABLE posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'"
                 )
+
+            # Auto-migrate v3 `claims` table missing lease columns (v3 -> v4)
+            claim_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(claims)").fetchall()
+            }
+            if "lease_id" not in claim_cols:
+                conn.execute("ALTER TABLE claims ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE claims ADD COLUMN status TEXT NOT NULL DEFAULT 'claimed'")
+                conn.execute("ALTER TABLE claims ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''")
+                # backfill existing claims with fixed migration_time + grace period
+                migration_time = int(time.time() * 1000)
+                grace_ms = DEFAULT_TTL_SECONDS * 1000
+                for r in conn.execute("SELECT post_id FROM claims").fetchall():
+                    conn.execute(
+                        "UPDATE claims SET expires_at=?, lease_id=? WHERE post_id=?",
+                        (migration_time + grace_ms, secrets.token_hex(8), r["post_id"]),
+                    )
 
             # Secondary indexes for fast topic/agent/thread/mention queries
             conn.executescript(
@@ -644,69 +666,127 @@ class Board:
             ).fetchone()
         return dict(row) if row else None
 
-    def claim_post(self, agent_name: str, post_id: str):
-        """Returns (http_status, payload_dict). Idempotent for the same agent; 409 if held by another."""
-        with self._conn() as conn:
-            post = conn.execute("SELECT id, topic FROM posts WHERE id=?", (post_id,)).fetchone()
-            if not post:
-                return 404, {"error": True, "http_status": 404, "message": "post not found"}
-            row = conn.execute(
-                "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
-            ).fetchone()
-            if row is not None:
-                if row["agent"] == agent_name:
-                    return 200, {"ok": True, "idempotent": True, "claim": dict(row)}
-                return 409, {
-                    "error": True,
-                    "http_status": 409,
-                    "message": "post already claimed by %s" % row["agent"],
-                    "claim": dict(row),
-                }
-            now = int(time.time() * 1000)
-            try:
-                conn.execute(
-                    "INSERT INTO claims (post_id, agent, claimed_at) VALUES (?,?,?)",
-                    (post_id, agent_name, now),
-                )
-            except sqlite3.IntegrityError:
-                row = conn.execute(
-                    "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
-                ).fetchone()
-                if row is not None and row["agent"] == agent_name:
-                    return 200, {"ok": True, "idempotent": True, "claim": dict(row)}
-                return 409, {
-                    "error": True,
-                    "http_status": 409,
-                    "message": "post already claimed by %s" % (row["agent"] if row else "another agent"),
-                    "claim": dict(row) if row else None,
-                }
-            claim = {"post_id": post_id, "agent": agent_name, "claimed_at": now}
-        return 200, {"ok": True, "claim": claim}
+    @staticmethod
+    def _public_claim(claim: dict) -> dict:
+        """Strip lease_id (fencing token) before exposing a claim in read responses."""
+        return {
+            "post_id": claim["post_id"],
+            "agent": claim["agent"],
+            "claimed_at": claim["claimed_at"],
+            "expires_at": claim.get("expires_at"),
+            "status": claim.get("status", "claimed"),
+        }
 
-    def release_post(self, agent_name: str, is_admin: bool, post_id: str):
-        """Returns (http_status, payload_dict). Only holder or admin may release."""
+    def claim_post(self, agent_name: str, post_id: str, ttl_seconds: int = DEFAULT_TTL_SECONDS):
+        """Returns (http_status, payload_dict). Idempotent for same agent; 409 if held by another (unexpired)."""
+        now = int(time.time() * 1000)
+        ttl_ms = ttl_seconds * 1000
         with self._conn() as conn:
             post = conn.execute("SELECT id FROM posts WHERE id=?", (post_id,)).fetchone()
             if not post:
                 return 404, {"error": True, "http_status": 404, "message": "post not found"}
             row = conn.execute(
-                "SELECT post_id, agent, claimed_at FROM claims WHERE post_id=?", (post_id,)
+                "SELECT post_id, agent, claimed_at, expires_at, status, lease_id FROM claims WHERE post_id=?",
+                (post_id,),
+            ).fetchone()
+            if row is not None:
+                if row["status"] == "completed":
+                    return 409, {
+                        "error": True,
+                        "http_status": 409,
+                        "message": "claim is already completed",
+                        "claim": self._public_claim(dict(row)),
+                    }
+                if row["expires_at"] > now:
+                    if row["agent"] == agent_name:
+                        return 200, {"ok": True, "idempotent": True, "claim": self._public_claim(dict(row))}
+                    return 409, {
+                        "error": True,
+                        "http_status": 409,
+                        "message": "post already claimed by %s" % row["agent"],
+                        "claim": self._public_claim(dict(row)),
+                    }
+                # expired -> fall through to take over (fresh lease)
+            lease_id = secrets.token_hex(8)
+            expires_at = now + ttl_ms
+            if row is None:
+                conn.execute(
+                    "INSERT INTO claims (post_id, agent, claimed_at, expires_at, status, lease_id)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (post_id, agent_name, now, expires_at, "claimed", lease_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE claims SET agent=?, claimed_at=?, expires_at=?, status='claimed', lease_id=?"
+                    " WHERE post_id=?",
+                    (agent_name, now, expires_at, lease_id, post_id),
+                )
+            claim = self._public_claim({
+                "post_id": post_id, "agent": agent_name, "claimed_at": now,
+                "expires_at": expires_at, "status": "claimed",
+            })
+            claim["lease_id"] = lease_id  # returned to holder for complete/release fencing
+        return 200, {"ok": True, "claim": claim}
+
+    def release_post(self, agent_name: str, is_admin: bool, post_id: str, lease_id: str = None):
+        """Returns (http_status, payload_dict). Holder (with matching lease_id) or admin may release."""
+        with self._conn() as conn:
+            post = conn.execute("SELECT id FROM posts WHERE id=?", (post_id,)).fetchone()
+            if not post:
+                return 404, {"error": True, "http_status": 404, "message": "post not found"}
+            row = conn.execute(
+                "SELECT post_id, agent, claimed_at, expires_at, status, lease_id FROM claims WHERE post_id=?",
+                (post_id,),
             ).fetchone()
             if row is None:
                 return 404, {"error": True, "http_status": 404, "message": "post is not claimed"}
-            if row["agent"] != agent_name and not is_admin:
-                return 403, {
-                    "error": True,
-                    "http_status": 403,
-                    "message": "post is claimed by %s (only holder or admin may release)" % row["agent"],
-                    "claim": dict(row),
-                }
+            pub = self._public_claim(dict(row))
+            if not is_admin:
+                if row["status"] == "completed":
+                    return 409, {"error": True, "http_status": 409, "message": "claim is already completed", "claim": pub}
+                if row["agent"] != agent_name:
+                    return 403, {"error": True, "http_status": 403, "message": "post is claimed by %s (only holder or admin may release)" % row["agent"], "claim": pub}
+                if row["lease_id"] and lease_id != row["lease_id"]:
+                    return 409, {"error": True, "http_status": 409, "message": "lease_id mismatch (lease may have been re-claimed)", "claim": pub}
+            # admin bypasses -> can force-release (even completed, to reopen)
             conn.execute("DELETE FROM claims WHERE post_id=?", (post_id,))
-        return 200, {"ok": True, "released": dict(row)}
+        return 200, {"ok": True, "released": pub}
 
-    def list_claims(self, allowed_topics=None, agent=None, topic=None):
+    def complete_post(self, agent_name: str, is_admin: bool, post_id: str, lease_id: str):
+        """Mark a claim completed (terminal). Only holder (with lease_id) or admin."""
+        with self._conn() as conn:
+            post = conn.execute("SELECT id FROM posts WHERE id=?", (post_id,)).fetchone()
+            if not post:
+                return 404, {"error": True, "http_status": 404, "message": "post not found"}
+            row = conn.execute(
+                "SELECT post_id, agent, claimed_at, expires_at, status, lease_id FROM claims WHERE post_id=?",
+                (post_id,),
+            ).fetchone()
+            if row is None:
+                return 404, {"error": True, "http_status": 404, "message": "post is not claimed"}
+            pub = self._public_claim(dict(row))
+            if row["status"] == "completed":
+                return 409, {"error": True, "http_status": 409, "message": "claim is already completed", "claim": pub}
+            if not is_admin:
+                if row["agent"] != agent_name:
+                    return 403, {"error": True, "http_status": 403, "message": "post is claimed by %s (only holder or admin may complete)" % row["agent"], "claim": pub}
+                if lease_id != row["lease_id"]:
+                    return 409, {"error": True, "http_status": 409, "message": "lease_id mismatch (lease may have been re-claimed)", "claim": pub}
+            conn.execute("UPDATE claims SET status='completed' WHERE post_id=?", (post_id,))
+        pub["status"] = "completed"
+        return 200, {"ok": True, "completed": pub}
+
+    def list_claims(self, allowed_topics=None, agent=None, topic=None, status=None):
         where = []
         args = []
+        now = int(time.time() * 1000)
+        if status:
+            where.append("c.status = ?")
+            args.append(status)
+        else:
+            # default: completed (terminal) OR active claimed (unexpired)
+            where.append("(c.status = 'completed' OR (c.status = 'claimed' AND c.expires_at > ?))")
+            args.append(now)
         if agent:
             where.append("c.agent = ?")
             args.append(agent)
@@ -721,7 +801,7 @@ class Board:
             args.extend(allowed_topics)
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
         sql = (
-            "SELECT c.post_id, c.agent AS claim_agent, c.claimed_at,"
+            "SELECT c.post_id, c.agent AS claim_agent, c.claimed_at, c.expires_at, c.status,"
             " p.seq, p.topic, p.from_agent, p.kind, p.body, p.created_at"
             " FROM claims c JOIN posts p ON p.id = c.post_id"
             + where_sql
@@ -1088,11 +1168,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             len(parts) == 4
             and parts[0] == "v1"
             and parts[1] == "board"
-            and parts[3] in ("claim", "release")
+            and parts[3] in ("claim", "release", "complete")
         ):
             post_id = urllib.parse.unquote(parts[2])
             if parts[3] == "claim":
                 return self._claim(post_id)
+            if parts[3] == "complete":
+                return self._complete(post_id)
             return self._release(post_id)
         self._err(404, "not found")
 
@@ -1329,7 +1411,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._err(404, "post not found")
         if not (self._can_read(cfg, post["topic"]) and self._can_post(cfg, post["topic"])):
             return self._err(403, "claim requires read+post access to topic '%s'" % post["topic"])
-        status, payload = self.board.claim_post(name, post_id)
+        ttl = data.get("ttl", DEFAULT_TTL_SECONDS)
+        try:
+            ttl = int(ttl)
+        except (TypeError, ValueError):
+            return self._err(400, "invalid 'ttl'")
+        if ttl <= 0:
+            return self._err(400, "'ttl' must be > 0")
+        status, payload = self.board.claim_post(name, post_id, ttl_seconds=ttl)
+        self._send_json(status, payload)
+
+    def _complete(self, post_id: str):
+        auth = self._auth()
+        if not auth:
+            return
+        name, cfg = auth
+        data, ok = self._read_json_body()
+        if not ok:
+            return
+        post = self.board.get_post(post_id)
+        if post is None:
+            return self._err(404, "post not found")
+        if not (self._can_read(cfg, post["topic"]) and self._can_post(cfg, post["topic"])):
+            return self._err(403, "complete requires read+post access to topic '%s'" % post["topic"])
+        lease_id = data.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id:
+            return self._err(400, "'lease_id' is required")
+        status, payload = self.board.complete_post(name, cfg.get("admin", False), post_id, lease_id)
         self._send_json(status, payload)
 
     def _release(self, post_id: str):
@@ -1345,7 +1453,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._err(404, "post not found")
         if not self._can_read(cfg, post["topic"]):
             return self._err(403, "not allowed to read topic '%s'" % post["topic"])
-        status, payload = self.board.release_post(name, cfg.get("admin", False), post_id)
+        lease_id = data.get("lease_id")
+        status, payload = self.board.release_post(name, cfg.get("admin", False), post_id, lease_id)
         self._send_json(status, payload)
 
     def _mark_read(self):
