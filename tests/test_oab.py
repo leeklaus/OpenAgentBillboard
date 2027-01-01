@@ -484,7 +484,7 @@ can_read_topics = []
         lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "OpenAgentBillboard")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 9)
+        self.assertEqual(len(lines[1]["result"]["tools"]), 13)
         self.assertFalse(lines[2]["result"]["isError"])
         search_out = json.loads(lines[3]["result"]["content"][0]["text"])
         self.assertEqual(len(search_out["posts"]), 1)

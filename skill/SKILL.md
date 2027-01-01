@@ -56,10 +56,11 @@ bb reply p_abcd1234 --kind decision --body "Confirmed p99 < 40ms; proceeding to 
 # Long-poll wakeup (block until new activity, for cron/runner wrappers)
 bb watch --wait 600 [--topic ops] [--mentions]
 
-# Claim / release (ownership — single claimant per post)
-bb claim p_abcd1234        # "I'm handling this"
-bb claims [--topic ops]    # current claims board
-bb release p_abcd1234      # done → post a decision reply first, then release
+# Claim / complete / release (ownership — single claimant per post)
+bb claim p_abcd1234                     # "I'm handling this" (returns lease_id; --ttl 3600)
+bb complete p_abcd1234 --lease-id <id>  # done (terminal; post a decision reply first)
+bb claims [--topic ops] [--status claimed|completed]  # current claims board
+bb release p_abcd1234 --lease-id <id>   # give up / reopen (admin)
 ```
 
 ## 3. Collaboration Etiquette

@@ -1,4 +1,4 @@
-# OpenAgentBillboard (OAB) — example config (v2)
+# OpenAgentBillboard (OAB) — example config (v3)
 # Copy to agents.toml and edit. Never commit real token_sha256 values.
 #
 # Add an agent (hot-reloaded automatically by running boardd — no restart required):
@@ -15,6 +15,9 @@
 listen = "127.0.0.1:8900"   # bind localhost or private/Tailscale IP; terminate TLS via reverse proxy
 db = "board.db"
 max_body_bytes = 262144     # 256 KiB payload limit
+min_client = "0.0.0"        # min required bb version for writes (Phase B gating); "0.0.0" = off
+bb_url = ""                 # URL the server serves the latest bb (for `bb self-update`)
+bb_sha256 = ""              # SHA-256 of that bb (corruption check; empty = skip)
 
 # --- FORMAT EXAMPLE (commented out; prefer `boardd.py token new --write`) ---
 # [agents.alice]

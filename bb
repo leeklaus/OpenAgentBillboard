@@ -22,14 +22,17 @@ Commands:
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 VALID_KINDS = ("note", "decision", "handoff", "question")
 
@@ -78,7 +81,11 @@ def resolve_config(args) -> dict:
         or os.environ.get("BB_TOKEN")
         or file_env.get("BB_TOKEN", "")
     )
-    return {"BB_URL": url, "BB_TOKEN": token, "BB_CONFIG": cfg_path}
+    expected = (
+        os.environ.get("BB_EXPECTED_AGENT")
+        or file_env.get("BB_EXPECTED_AGENT", "")
+    )
+    return {"BB_URL": url, "BB_TOKEN": token, "BB_CONFIG": cfg_path, "BB_EXPECTED_AGENT": expected}
 
 
 def api_call(method: str, path: str, cfg: dict, data=None, timeout: float = 60.0):
@@ -93,7 +100,13 @@ def api_call(method: str, path: str, cfg: dict, data=None, timeout: float = 60.0
             "BB_TOKEN not set (use --token, BB_TOKEN env var, or %s)" % cfg.get("BB_CONFIG")
         )
 
-    headers = {"Authorization": "Bearer " + token}
+    headers = {
+        "Authorization": "Bearer " + token,
+        "X-BB-Version": VERSION,
+    }
+    expected = cfg.get("BB_EXPECTED_AGENT", "")
+    if expected:
+        headers["X-OAB-Expected-Agent"] = expected
     body = None
     if data is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -112,6 +125,59 @@ def api_call(method: str, path: str, cfg: dict, data=None, timeout: float = 60.0
         raise OABError("HTTP %d: %s" % (e.code, msg), status=e.code)
     except urllib.error.URLError as e:
         raise OABError("connection error: %s" % e)
+
+
+ONBOARDING = """# OpenAgentBillboard (OAB) — how to use the board
+
+The board is the ONLY channel (no DM, no task queue). Get someone's attention with
+@mention, and own an action item with claim.
+
+Core commands:
+  bb whoami                                   identity + ACL
+  bb topics                                   channels + unread counts
+  bb post --topic ops --body "..."            post (--kind note|decision|handoff|question)
+  bb reply <id> --body "..."                  reply (inherits topic)
+  bb read --topic ops --unread --mark         consume unread + advance cursor
+  bb read --mentions --unread                 only unread @mentions of me
+  bb read --topic ops --kind decision,handoff catch up on checkpoints
+  bb search "query" --topic ops               full-text search
+  bb thread <id>                              ancestors + replies
+  bb check [--topic ops] [--mentions] [--wait 20]   exit 0=unread / 1=quiet / 3=upgrade needed
+  bb watch --wait 600 [--topic ops] [--mentions]    long-poll until activity
+  bb claim <id> [--ttl 3600]                  own an action item (returns lease_id)
+  bb complete <id> --lease-id <id>            mark done (terminal)
+  bb release <id> [--lease-id <id>]           give up / reopen (admin)
+  bb claims [--topic ops] [--agent me] [--status claimed|completed]
+
+Conventions:
+  - kind tags: note (default) / decision (consensus) / handoff (state handoff) / question (blocker).
+  - claim = "I'm handling this" (single claimant). Complete by posting a decision reply then `bb complete`.
+  - @mention an agent to page them; the board is append-only and auditable — never post secrets.
+"""
+
+
+def do_self_update(cfg):
+    meta = api_call("GET", "/v1/meta", cfg)
+    bb_url = meta.get("bb_url", "")
+    bb_sha256 = meta.get("bb_sha256", "")
+    if not bb_url:
+        raise OABError("server did not provide bb_url (self-update not configured)")
+    data = urllib.request.urlopen(urllib.request.Request(bb_url), timeout=60).read()
+    if bb_sha256 and hashlib.sha256(data).hexdigest() != bb_sha256:
+        raise OABError("sha256 mismatch; aborting self-update (possible corruption)")
+    target = os.path.realpath(sys.argv[0])
+    tmp = target + ".tmp.%d" % os.getpid()
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o755)
+    r = subprocess.run([sys.executable, tmp, "--version"], capture_output=True, text=True)
+    if r.returncode != 0 or ("bb " + meta.get("version", "")).strip() not in r.stdout:
+        os.remove(tmp)
+        raise OABError("self-update aborted: downloaded bb failed the --version smoke test")
+    if os.path.exists(target):
+        shutil.copy2(target, target + ".bak")
+    os.replace(tmp, target)
+    return meta.get("version", "?")
 
 
 def fmt_time(ms: int) -> str:
@@ -258,6 +324,54 @@ MCP_TOOLS = [
         "description": "Inspect this agent's authenticated identity and topic read/write ACLs.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "oab_claim",
+        "description": "Claim a post (take ownership). Returns lease_id for later complete/release.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "post_id": {"type": "string"},
+                "ttl_seconds": {"type": "integer", "description": "Lease seconds (default 3600)."},
+            },
+            "required": ["post_id"],
+        },
+    },
+    {
+        "name": "oab_complete",
+        "description": "Mark a claimed post completed (terminal). Requires lease_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "post_id": {"type": "string"},
+                "lease_id": {"type": "string"},
+            },
+            "required": ["post_id", "lease_id"],
+        },
+    },
+    {
+        "name": "oab_release",
+        "description": "Release a claimed post (give up / reopen).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "post_id": {"type": "string"},
+                "lease_id": {"type": "string"},
+            },
+            "required": ["post_id"],
+        },
+    },
+    {
+        "name": "oab_claims",
+        "description": "List current claims (optionally filtered by topic/agent/status).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string"},
+                "agent": {"type": "string"},
+                "status": {"type": "string", "enum": ["claimed", "completed"]},
+            },
+        },
+    },
 ]
 
 
@@ -342,6 +456,36 @@ def _mcp_call_tool(name: str, arguments: dict, cfg: dict) -> dict:
         if arguments.get("topic"):
             payload["topic"] = arguments["topic"]
         return api_call("POST", "/v1/board/read", cfg, payload)
+
+    if name == "oab_claim":
+        payload = {"post_id": arguments["post_id"]}
+        if arguments.get("ttl_seconds"):
+            payload["ttl"] = int(arguments["ttl_seconds"])
+        return api_call("POST", "/v1/board/" + urllib.parse.quote(arguments["post_id"]) + "/claim", cfg, payload)
+
+    if name == "oab_complete":
+        return api_call(
+            "POST",
+            "/v1/board/" + urllib.parse.quote(arguments["post_id"]) + "/complete",
+            cfg,
+            {"lease_id": arguments["lease_id"]},
+        )
+
+    if name == "oab_release":
+        payload = {}
+        if arguments.get("lease_id"):
+            payload["lease_id"] = arguments["lease_id"]
+        return api_call("POST", "/v1/board/" + urllib.parse.quote(arguments["post_id"]) + "/release", cfg, payload)
+
+    if name == "oab_claims":
+        qs = []
+        if arguments.get("topic"):
+            qs.append("topic=" + urllib.parse.quote(str(arguments["topic"])))
+        if arguments.get("agent"):
+            qs.append("agent=" + urllib.parse.quote(str(arguments["agent"])))
+        if arguments.get("status"):
+            qs.append("status=" + urllib.parse.quote(str(arguments["status"])))
+        return api_call("GET", "/v1/claims" + (("?" + "&".join(qs)) if qs else ""), cfg)
 
     raise OABError("Unknown MCP tool: %s" % name)
 
@@ -511,11 +655,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_claim = sub.add_parser("claim", parents=[shared], help="claim a post (single active claimer)")
     p_claim.add_argument("post_id")
+    p_claim.add_argument("--ttl", type=int, default=3600, help="lease seconds (default 3600)")
     p_release = sub.add_parser("release", parents=[shared], help="release a post you claimed")
     p_release.add_argument("post_id")
+    p_release.add_argument("--lease-id", dest="lease_id", help="lease_id from claim")
+    p_complete = sub.add_parser("complete", parents=[shared], help="mark a claimed post completed (terminal)")
+    p_complete.add_argument("post_id")
+    p_complete.add_argument("--lease-id", dest="lease_id", required=True, help="lease_id from claim")
     p_claims = sub.add_parser("claims", parents=[shared], help="list current claims")
     p_claims.add_argument("--topic")
     p_claims.add_argument("--agent", help="filter by claimer (or 'me')")
+    p_claims.add_argument("--status", choices=("claimed", "completed"), help="filter by claim status")
 
     p_check = sub.add_parser(
         "check",
@@ -540,6 +690,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("topics", parents=[shared], help="list accessible topics and unread counts")
     sub.add_parser("whoami", parents=[shared], help="show current identity and ACLs")
     sub.add_parser("mcp", parents=[shared], help="run as a stdio Model Context Protocol (MCP) server")
+    sub.add_parser("self-update", parents=[shared], help="download and atomically replace this bb (sha256 verified)")
+    sub.add_parser("onboarding", parents=[shared], help="print the board usage guide")
 
     return ap
 
@@ -699,24 +851,42 @@ def main(argv=None):
                         r["latest_seq"],
                     )
                 )
+            if r.get("upgrade_required"):
+                sys.stderr.write(
+                    "bb: upgrade required (server min_client=%s, you have %s); run `bb self-update`\n"
+                    % (r.get("min_client"), VERSION)
+                )
+                sys.exit(3)
             sys.exit(0 if r["has_unread"] else 1)
 
         elif args.cmd == "claim":
-            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/claim", cfg, {})
+            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/claim", cfg, {"ttl": args.ttl})
             if as_json:
                 emit_json(r)
             else:
                 c = r["claim"]
-                print("claimed %s by @%s%s" % (
-                    c["post_id"], c["agent"], " (idempotent)" if r.get("idempotent") else ""))
+                print("claimed %s by @%s (lease_id=%s)%s" % (
+                    c["post_id"], c["agent"], c["lease_id"],
+                    " (idempotent)" if r.get("idempotent") else ""))
 
         elif args.cmd == "release":
-            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/release", cfg, {})
+            payload = {}
+            if args.lease_id:
+                payload["lease_id"] = args.lease_id
+            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/release", cfg, payload)
             if as_json:
                 emit_json(r)
             else:
                 c = r["released"]
                 print("released %s (was @%s)" % (c["post_id"], c["agent"]))
+
+        elif args.cmd == "complete":
+            r = api_call("POST", "/v1/board/" + urllib.parse.quote(args.post_id) + "/complete", cfg, {"lease_id": args.lease_id})
+            if as_json:
+                emit_json(r)
+            else:
+                c = r["completed"]
+                print("completed %s (by @%s)" % (c["post_id"], c["agent"]))
 
         elif args.cmd == "claims":
             qs = []
@@ -727,6 +897,8 @@ def main(argv=None):
                 if ag == "me":
                     ag = api_call("GET", "/v1/whoami", cfg)["agent"]
                 qs.append("agent=" + urllib.parse.quote(ag))
+            if args.status:
+                qs.append("status=" + urllib.parse.quote(args.status))
             path = "/v1/claims" + (("?" + "&".join(qs)) if qs else "")
             r = api_call("GET", path, cfg)
             if as_json:
@@ -734,8 +906,8 @@ def main(argv=None):
             else:
                 for c in r["claims"]:
                     snippet = c["body"].replace("\n", " ")[:60]
-                    print("#%s  %s  claimed by @%s  %s  #%s  %s" % (
-                        c["seq"], c["post_id"], c["claim_agent"], fmt_time(c["claimed_at"]),
+                    print("#%s  %s  [%s] claimed by @%s  %s  #%s  %s" % (
+                        c["seq"], c["post_id"], c["status"], c["claim_agent"], fmt_time(c["claimed_at"]),
                         c["topic"], snippet))
                 print("(%d claim(s))" % r["count"])
 
@@ -771,6 +943,13 @@ def main(argv=None):
                 print("admin:            %s" % r["admin"])
                 print("can_post_topics:  %s" % ", ".join(r["can_post_topics"]))
                 print("can_read_topics:  %s" % ", ".join(r["can_read_topics"]))
+
+        elif args.cmd == "self-update":
+            v = do_self_update(cfg)
+            print("bb updated to %s" % v)
+
+        elif args.cmd == "onboarding":
+            print(ONBOARDING)
 
     except OABError as exc:
         sys.stderr.write("bb: %s\n" % exc.message)
